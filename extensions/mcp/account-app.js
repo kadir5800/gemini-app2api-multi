@@ -1,3 +1,5 @@
+import { STUDIO_PANEL_CSS, STUDIO_PANEL_SCRIPT } from './studio-panel.js';
+
 export const ACCOUNT_APP_URI = 'ui://gemini-app/account.html';
 export const ACCOUNT_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
@@ -1144,6 +1146,7 @@ const ACCOUNT_APP_HTML = `<!doctype html>
     font-size: 12px;
     color: var(--fg-muted);
   }
+${STUDIO_PANEL_CSS}
 </style>
 </head>
 <body>
@@ -1562,6 +1565,10 @@ const ACCOUNT_APP_HTML = `<!doctype html>
     if (typeof window.removeEventListener === 'function') {
       window.removeEventListener('focus', onViewResume);
     }
+    if (typeof studio !== 'undefined' && studio.poolPollTimer) {
+      clearTimeout(studio.poolPollTimer);
+      studio.poolPollTimer = null;
+    }
     if (bootstrapTimer) {
       clearTimeout(bootstrapTimer);
       bootstrapTimer = null;
@@ -1600,6 +1607,7 @@ const ACCOUNT_APP_HTML = `<!doctype html>
     const wasSignedIn = state.signedIn;
 
     state.loading = false;
+    if (typeof syncPoolFromStructured === 'function') syncPoolFromStructured(data);
     if (data.connectionMode === 'direct' || data.connectionMode === 'gateway') {
       state.connectionMode = data.connectionMode;
     }
@@ -2586,6 +2594,7 @@ const ACCOUNT_APP_HTML = `<!doctype html>
     );
   }
 
+${STUDIO_PANEL_SCRIPT}
   function render() {
     syncDocumentLang();
     root.textContent = '';
@@ -2652,6 +2661,20 @@ const ACCOUNT_APP_HTML = `<!doctype html>
           el('div', { class: 'btn-row' }, el('span', { class: 'spinner' }), el('span', null, t('checkingAccountStatus'))),
         ),
       );
+      reportSize();
+      return;
+    }
+
+    root.appendChild(renderStudioTabsBar());
+    if (studio.activeTab === 'studio') {
+      root.appendChild(renderStudioView());
+      root.appendChild(el('div', { class: 'foot' }, isGatewayMode ? t('footerNoteGateway') : t('footerNote')));
+      reportSize();
+      return;
+    }
+    if (studio.activeTab === 'accounts') {
+      root.appendChild(renderPoolAccountsView());
+      root.appendChild(el('div', { class: 'foot' }, isGatewayMode ? t('footerNoteGateway') : t('footerNote')));
       reportSize();
       return;
     }

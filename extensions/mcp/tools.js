@@ -75,6 +75,11 @@ import {
   createMcpFeatureSettingsStore,
 } from './settings.js';
 import { createGatewayClient } from './gateway-client.js';
+import { ALLOWED_POOL_ROUTING_MODES } from './account-pool.js';
+import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from '../../src/gateway/quota-failover.mjs';
+
+const MAX_STUDIO_INLINE_MEDIA_BYTES = 16 * 1024 * 1024;
+const STUDIO_DEFAULT_OUTPUT_DIR = path.join(os.homedir(), '.gemini-app2api-mcp', 'outputs');
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const STREAM_PREFIX_BYTES = 2048;
@@ -169,6 +174,20 @@ function buildStandaloneToolDefinitions({ includeYoutube = false, gatewayMode = 
               'save_gateway_config',
               'test_gateway_connection',
               'clear_gateway_config',
+              'pool_add_account',
+              'pool_complete_callback',
+              'pool_cancel_login',
+              'pool_select_account',
+              'pool_remove_account',
+              'pool_set_account_enabled',
+              'pool_set_routing_mode',
+              'pool_accept_terms',
+              'pool_refresh_quota',
+              'studio_chat',
+              'studio_search',
+              'studio_generate_image',
+              'studio_generate_music',
+              'studio_generate_video',
             ],
           },
           accept_terms: { type: 'boolean' },
@@ -177,6 +196,20 @@ function buildStandaloneToolDefinitions({ includeYoutube = false, gatewayMode = 
           expected_server_instance_id: { type: 'string' },
           flow_id: { type: 'string' },
           callback_url: { type: 'string' },
+          account_id: { type: 'string' },
+          routing_mode: { type: 'string', enum: ALLOWED_POOL_ROUTING_MODES },
+          prompt: { type: 'string' },
+          query: { type: 'string' },
+          system: { type: 'string' },
+          thinking_level: { type: ['integer', 'string'] },
+          messages: { type: 'array' },
+          images: { type: 'array' },
+          documents: { type: 'array' },
+          aspect_ratio: { type: 'string' },
+          quality: { type: 'string' },
+          format: { type: 'string' },
+          include_cover: { type: 'boolean' },
+          include_thumbnail: { type: 'boolean' },
           feature: {
             type: 'string',
             enum: FEATURE_DEFINITIONS.map((f) => f.id),
@@ -738,6 +771,7 @@ export async function saveGeneratedImageFile(
 
 export function createMcpToolHandlers({
   authManager,
+  accountPool = null,
   clientLabel = 'mcp-gemini-app',
   loginCommand = 'npx mcp-gemini-app login',
   openTurn = defaultOpenDirectTurn,
@@ -1001,200 +1035,377 @@ export function createMcpToolHandlers({
     return refImages.map((img) => `data:${img.mimeType};base64,${img.data.toString('base64')}`);
   }
 
-  async function callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true } = {}) {
-    const cred = await authManager.getValidCredential({ signal });
-    const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
-    const configuredDefault =
-      !modelExplicit && typeof settingsStore?.readState === 'function'
-        ? settingsStore.readState().defaultModel
-        : DEFAULT_WORKER_MODEL_AUTO;
-    const baseModel =
-      !modelExplicit && configuredDefault && configuredDefault !== DEFAULT_WORKER_MODEL_AUTO
-        ? configuredDefault
-        : payload.model;
-    const effectiveModel = !payload.native_search && !payload.native_youtube
-      ? confirmedTier === 'free'
-        ? 'gemini-auto'
-        : !modelExplicit && isModelExcludedForTier(baseModel, confirmedTier)
-          ? 'gemini-hydrogen'
-          : baseModel
-      : payload.model;
-    const effectivePayload = {
-      ...payload,
-      model: effectiveModel,
+  function hasPoolAccounts() {
+    return Boolean(accountPool && typeof accountPool.listAccounts === 'function' && accountPool.listAccounts().length > 0);
+  }
+
+  function isAuthRefreshOrRejectedError(err) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    return (
+      code === 'NATIVE_PERMISSION_OR_AUTH' ||
+      code === 'NATIVE_AUTH_REJECTED' ||
+      code === 'NATIVE_PERMISSION_REJECTED' ||
+      code === 'OAUTH_INVALID_GRANT' ||
+      code === 'invalid_grant'
+    );
+  }
+
+  function isPoolFailoverError(err) {
+    if (!err || err.generationCommitted === true) return false;
+    if (isExplicitQuotaFailure(err)) return true;
+    const code = typeof err?.code === 'string' ? err.code.toUpperCase() : '';
+    const status = Number(err?.status);
+    if (status === 429 || status === 401 || status === 403) return true;
+    if (
+      code === 'QUOTA_EXCEEDED' ||
+      code === 'RESOURCE_EXHAUSTED' ||
+      code === 'RATE_LIMITED' ||
+      code === 'NATIVE_RATE_LIMITED' ||
+      code === 'NATIVE_QUOTA_EXCEEDED' ||
+      code === 'NATIVE_QUOTA_EXHAUSTED' ||
+      code === 'NATIVE_QUOTA_INSUFFICIENT' ||
+      code === 'NATIVE_PERMISSION_OR_AUTH' ||
+      code === 'NATIVE_AUTH_REJECTED' ||
+      code === 'NATIVE_PERMISSION_REJECTED' ||
+      code === 'OAUTH_INVALID_GRANT' ||
+      code === 'OAUTH_REFRESH_FAILED' ||
+      code === 'EMPTY_RESPONSE'
+    ) {
+      return true;
+    }
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      msg.includes('quota') ||
+      msg.includes('rate limit') ||
+      msg.includes('too many requests') ||
+      msg.includes('resource exhausted') ||
+      msg.includes('limit reached')
+    );
+  }
+
+  function cooldownInfoForError(err) {
+    const code = typeof err?.code === 'string' ? err.code.toUpperCase() : '';
+    const msg = String(err?.message || '').toLowerCase();
+    if (code === 'OAUTH_INVALID_GRANT') {
+      return { reason: 'needs_reauth', needsReauth: true };
+    }
+    if (isTransientQuotaDowngrade(err)) {
+      return { reason: 'quota_insufficient', durationMs: 2 * 60_000 };
+    }
+    if (
+      code === 'QUOTA_EXCEEDED' ||
+      code === 'RESOURCE_EXHAUSTED' ||
+      code === 'NATIVE_QUOTA_EXCEEDED' ||
+      code === 'NATIVE_QUOTA_EXHAUSTED' ||
+      msg.includes('quota') ||
+      msg.includes('limit reached')
+    ) {
+      return { reason: 'quota_exceeded', durationMs: 5 * 60_000 };
+    }
+    if (err?.status === 429 || code.includes('RATE_LIMIT') || msg.includes('rate limit') || msg.includes('too many requests')) {
+      return { reason: 'rate_limited', durationMs: 60_000 };
+    }
+    return { reason: 'temporary_error', durationMs: 30_000 };
+  }
+
+  function buildAccountBadge(account) {
+    if (!account) return null;
+    return {
+      id: account.id,
+      label: account.label || account.accountEmail || account.id,
+      email: account.accountEmail || null,
+      tier: account.subscriptionTier || 'unknown',
     };
-    if (effectiveModel === 'gemini-auto') delete effectivePayload.thinking_level;
-    const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
-    const deadlineAt = effectiveTimeout > 0 ? Date.now() + effectiveTimeout : null;
-    const remainingTimeoutMs = () => {
-      if (deadlineAt === null) return effectiveTimeout;
-      const left = deadlineAt - Date.now();
-      if (left <= 0) {
-        throw Object.assign(new Error('Direct Gemini request timed out'), { code: 'REQUEST_TIMEOUT' });
+  }
+
+  async function runWithAccountPool(execute, { preferredAccountId = null, allowFailover = null, signal, canFailover = () => true } = {}) {
+    const candidates = accountPool.getCandidateOrder({ preferredAccountId, allowFailover });
+    if (!candidates.length) {
+      throw Object.assign(
+        new Error(`Not signed in to Google Gemini. Open the Gemini App panel to add an account, or run \`${loginCommand}\`.`),
+        { code: 'MCP_AUTH_REQUIRED' },
+      );
+    }
+    let lastError = null;
+    let firstFailedAccount = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      if (signal?.aborted) {
+        throw Object.assign(new Error('Request cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
       }
-      return Math.max(1, left);
-    };
-    const hasTools = Array.isArray(effectivePayload.tools) && effectivePayload.tools.length > 0;
-    const wantStream =
-      typeof onTextDelta === 'function' &&
-      !effectivePayload.native_search &&
-      !effectivePayload.native_youtube &&
-      !effectivePayload.response_format &&
-      !hasTools;
-    let publishedToCallback = false;
-
-    const invoke = async (accessToken, { recoveryCode, recoveryReason } = {}) => {
-      const attemptTimeout = remainingTimeoutMs();
-      let textBuffer = '';
-      let pendingSurrogate = '';
-      let committed = false;
-      let publishedBytes = 0;
-
-      const emitReady = (delta) => {
-        if (!delta) return;
-        const { ready, trailing } = splitCompleteCodePoints(pendingSurrogate + delta);
-        pendingSurrogate = trailing;
-        if (ready) {
-          onTextDelta(ready);
-          publishedBytes += Buffer.byteLength(ready, 'utf8');
-          publishedToCallback = true;
+      let cred;
+      try {
+        cred = await accountPool.getValidAccountCredential(candidate.id, { signal });
+      } catch (err) {
+        lastError = err;
+        if (i + 1 < candidates.length && !signal?.aborted) {
+          if (!firstFailedAccount) firstFailedAccount = candidate.label || candidate.accountEmail || candidate.id;
+          continue;
         }
-      };
+        throw err;
+      }
+      try {
+        let value;
+        try {
+          value = await execute(cred, {
+            refreshAccessToken: async () => (await accountPool.getValidAccountCredential(candidate.id, { signal, forceRefresh: true })).access,
+            refreshCredential: async () => await accountPool.getValidAccountCredential(candidate.id, { signal, forceRefresh: true }),
+          });
+        } catch (innerErr) {
+          if (
+            canFailover() &&
+            !innerErr?.generationCommitted &&
+            isAuthRefreshOrRejectedError(innerErr) &&
+            innerErr?.code !== 'OAUTH_INVALID_GRANT' &&
+            !signal?.aborted
+          ) {
+            const refreshedCred = await accountPool.getValidAccountCredential(candidate.id, { signal, forceRefresh: true });
+            value = await execute(refreshedCred, {
+              refreshAccessToken: async () => refreshedCred.access,
+              refreshCredential: async () => refreshedCred,
+            });
+          } else {
+            throw innerErr;
+          }
+        }
+        accountPool.clearAccountCooldown(candidate.id);
+        accountPool.markAccountUsed(candidate.id);
+        return {
+          value,
+          account: buildAccountBadge(cred),
+          failoverFrom: firstFailedAccount,
+        };
+      } catch (err) {
+        lastError = err;
+        if (isPoolFailoverError(err)) {
+          accountPool.markAccountCooldown(candidate.id, cooldownInfoForError(err));
+        }
+        if (
+          canFailover() &&
+          isPoolFailoverError(err) &&
+          i + 1 < candidates.length &&
+          !signal?.aborted
+        ) {
+          if (!firstFailedAccount) firstFailedAccount = candidate.label || candidate.accountEmail || candidate.id;
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError || Object.assign(new Error('No healthy accounts available in pool.'), { code: 'POOL_EXHAUSTED' });
+  }
 
-      const onDelta = wantStream
-        ? (event) => {
-            if (!event || typeof event !== 'object') return;
-            if (event.reset) {
-              if (!committed) {
-                textBuffer = '';
-                pendingSurrogate = '';
-                return;
-              }
-              throw Object.assign(
-                new Error('Upstream stream reset after output already started'),
-                { code: 'NON_MONOTONIC_NATIVE_RESPONSE' },
-              );
-            }
-            if (typeof event.content === 'string' && event.content.length > 0) {
-              if (committed) {
-                emitReady(event.content);
-              } else {
-                textBuffer += event.content;
-                const { ready } = splitCompleteCodePoints(textBuffer);
-                if (Buffer.byteLength(ready, 'utf8') >= STREAM_PREFIX_BYTES) {
-                  committed = true;
-                  const toFlush = textBuffer;
+  async function callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, preferredAccountId = null } = {}) {
+    const executeForCredential = async (cred, { refreshCredential }) => {
+      const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
+      const configuredDefault =
+        !modelExplicit && typeof settingsStore?.readState === 'function'
+          ? settingsStore.readState().defaultModel
+          : DEFAULT_WORKER_MODEL_AUTO;
+      const baseModel =
+        !modelExplicit && configuredDefault && configuredDefault !== DEFAULT_WORKER_MODEL_AUTO
+          ? configuredDefault
+          : payload.model;
+      const effectiveModel = !payload.native_search && !payload.native_youtube
+        ? confirmedTier === 'free'
+          ? 'gemini-auto'
+          : !modelExplicit && isModelExcludedForTier(baseModel, confirmedTier)
+            ? 'gemini-hydrogen'
+            : baseModel
+        : payload.model;
+      const effectivePayload = {
+        ...payload,
+        model: effectiveModel,
+      };
+      if (effectiveModel === 'gemini-auto') delete effectivePayload.thinking_level;
+      const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
+      const deadlineAt = effectiveTimeout > 0 ? Date.now() + effectiveTimeout : null;
+      const remainingTimeoutMs = () => {
+        if (deadlineAt === null) return effectiveTimeout;
+        const left = deadlineAt - Date.now();
+        if (left <= 0) {
+          throw Object.assign(new Error('Direct Gemini request timed out'), { code: 'REQUEST_TIMEOUT' });
+        }
+        return Math.max(1, left);
+      };
+      const hasTools = Array.isArray(effectivePayload.tools) && effectivePayload.tools.length > 0;
+      const wantStream =
+        typeof onTextDelta === 'function' &&
+        !effectivePayload.native_search &&
+        !effectivePayload.native_youtube &&
+        !effectivePayload.response_format &&
+        !hasTools;
+      let publishedToCallback = false;
+
+      const invoke = async (accessToken, { recoveryCode, recoveryReason } = {}) => {
+        const attemptTimeout = remainingTimeoutMs();
+        let textBuffer = '';
+        let pendingSurrogate = '';
+        let committed = false;
+        let publishedBytes = 0;
+
+        const emitReady = (delta) => {
+          if (!delta) return;
+          const { ready, trailing } = splitCompleteCodePoints(pendingSurrogate + delta);
+          pendingSurrogate = trailing;
+          if (ready) {
+            onTextDelta(ready);
+            publishedBytes += Buffer.byteLength(ready, 'utf8');
+            publishedToCallback = true;
+          }
+        };
+
+        const onDelta = wantStream
+          ? (event) => {
+              if (!event || typeof event !== 'object') return;
+              if (event.reset) {
+                if (!committed) {
                   textBuffer = '';
-                  emitReady(toFlush);
+                  pendingSurrogate = '';
+                  return;
+                }
+                throw Object.assign(
+                  new Error('Upstream stream reset after output already started'),
+                  { code: 'NON_MONOTONIC_NATIVE_RESPONSE' },
+                );
+              }
+              if (typeof event.content === 'string' && event.content.length > 0) {
+                if (committed) {
+                  emitReady(event.content);
+                } else {
+                  textBuffer += event.content;
+                  const { ready } = splitCompleteCodePoints(textBuffer);
+                  if (Buffer.byteLength(ready, 'utf8') >= STREAM_PREFIX_BYTES) {
+                    committed = true;
+                    const toFlush = textBuffer;
+                    textBuffer = '';
+                    emitReady(toFlush);
+                  }
                 }
               }
             }
-          }
-        : () => {};
+          : () => {};
 
-      const provider = new NativeDirectProvider(
-        { getValidAccessToken: async () => accessToken },
-        {
-          openTurn,
-          ...(uploadImages ? { uploadImages } : {}),
-          ...(deleteConversation ? { deleteConversation } : {}),
-          nativeToolRunner: runNativeToolTurn,
-          blobCache: imageBlobCache,
-          modelAlias: effectiveModel,
-          allowAutoModel: effectiveModel === 'gemini-auto',
+        const provider = new NativeDirectProvider(
+          { getValidAccessToken: async () => accessToken },
+          {
+            openTurn,
+            ...(uploadImages ? { uploadImages } : {}),
+            ...(deleteConversation ? { deleteConversation } : {}),
+            nativeToolRunner: runNativeToolTurn,
+            blobCache: imageBlobCache,
+            modelAlias: effectiveModel,
+            allowAutoModel: effectiveModel === 'gemini-auto',
+            timeoutMs: attemptTimeout,
+          },
+        );
+        const turnResult = await provider.runTurn(clientLabel, effectivePayload, onDelta, {
+          incrementalOutput: wantStream,
+          ...(wantStream
+            ? {
+                getOutputCommitState: () => ({
+                  publishedBytes: committed ? publishedBytes : 0,
+                  toolCallCount: 0,
+                }),
+              }
+            : {}),
+          ...(recoveryCode ? { recoveryCode, recoveryReason } : {}),
+          ...(imageCache?.size ? { imageCache } : {}),
+          signal,
           timeoutMs: attemptTimeout,
-        },
-      );
-      const turnResult = await provider.runTurn(clientLabel, effectivePayload, onDelta, {
-        incrementalOutput: wantStream,
-        ...(wantStream
-          ? {
-              getOutputCommitState: () => ({
-                publishedBytes: committed ? publishedBytes : 0,
-                toolCallCount: 0,
-              }),
-            }
-          : {}),
-        ...(recoveryCode ? { recoveryCode, recoveryReason } : {}),
-        ...(imageCache?.size ? { imageCache } : {}),
-        signal,
-        timeoutMs: attemptTimeout,
-      });
-      const content = typeof turnResult?.content === 'string' ? turnResult.content : '';
-      const toolCalls = Array.isArray(turnResult?.calls) ? turnResult.calls : [];
-      const incomplete = Boolean(turnResult?.incomplete);
-      if (wantStream && !incomplete) {
-        if (textBuffer.length > 0) {
-          committed = true;
-          const toFlush = textBuffer;
-          textBuffer = '';
-          emitReady(toFlush);
-        } else if (!committed && !publishedToCallback && content.length > 0) {
-          committed = true;
-          emitReady(content);
+        });
+        const content = typeof turnResult?.content === 'string' ? turnResult.content : '';
+        const toolCalls = Array.isArray(turnResult?.calls) ? turnResult.calls : [];
+        const incomplete = Boolean(turnResult?.incomplete);
+        if (wantStream && !incomplete) {
+          if (textBuffer.length > 0) {
+            committed = true;
+            const toFlush = textBuffer;
+            textBuffer = '';
+            emitReady(toFlush);
+          } else if (!committed && !publishedToCallback && content.length > 0) {
+            committed = true;
+            emitReady(content);
+          }
+          if (pendingSurrogate) {
+            onTextDelta('\uFFFD');
+            publishedBytes += Buffer.byteLength('\uFFFD', 'utf8');
+            publishedToCallback = true;
+            pendingSurrogate = '';
+          }
         }
-        if (pendingSurrogate) {
-          onTextDelta('\uFFFD');
-          publishedBytes += Buffer.byteLength('\uFFFD', 'utf8');
-          publishedToCallback = true;
-          pendingSurrogate = '';
-        }
-      }
-      return {
-        content,
-        toolCalls,
-        model: turnResult?.model || effectiveModel,
-        annotations: Array.isArray(turnResult?.annotations) ? turnResult.annotations : [],
-        ...(turnResult?.nativeYoutube ? { nativeYoutube: turnResult.nativeYoutube } : {}),
-        usage: turnResult?.usage ?? null,
-        incomplete,
-        incompleteReason: turnResult?.outputError?.code || turnResult?.incompleteDetails?.reason || null,
-        streamed: publishedToCallback,
+        return {
+          content,
+          toolCalls,
+          model: turnResult?.model || effectiveModel,
+          annotations: Array.isArray(turnResult?.annotations) ? turnResult.annotations : [],
+          ...(turnResult?.nativeYoutube ? { nativeYoutube: turnResult.nativeYoutube } : {}),
+          usage: turnResult?.usage ?? null,
+          incomplete,
+          incompleteReason: turnResult?.outputError?.code || turnResult?.incompleteDetails?.reason || null,
+          streamed: publishedToCallback,
+        };
       };
-    };
 
-    const canRecoverProtocol = hasTools || Boolean(effectivePayload.response_format);
-    const invokeWithRecovery = async (accessToken) => {
+      const canRecoverProtocol = hasTools || Boolean(effectivePayload.response_format);
+      const invokeWithRecovery = async (accessToken) => {
+        try {
+          return await invoke(accessToken);
+        } catch (err) {
+          const kind = canRecoverProtocol && !publishedToCallback && !signal?.aborted
+            ? automaticRecoveryKind(err, effectiveModel, { allowAutoModel: effectiveModel === 'gemini-auto' })
+            : null;
+          if (kind === 'structured_output' || kind === 'tool_protocol') {
+            return await invoke(accessToken, {
+              recoveryCode: err.code,
+              recoveryReason: err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null,
+            });
+          }
+          throw err;
+        }
+      };
+
       try {
-        return await invoke(accessToken);
+        return await invokeWithRecovery(cred.access);
       } catch (err) {
-        const kind = canRecoverProtocol && !publishedToCallback && !signal?.aborted
-          ? automaticRecoveryKind(err, effectiveModel, { allowAutoModel: effectiveModel === 'gemini-auto' })
-          : null;
-        if (kind === 'structured_output' || kind === 'tool_protocol') {
-          return await invoke(accessToken, {
-            recoveryCode: err.code,
-            recoveryReason: err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null,
-          });
+        if (
+          refreshCredential &&
+          !publishedToCallback &&
+          (err?.code === 'NATIVE_PERMISSION_OR_AUTH' ||
+            err?.code === 'NATIVE_AUTH_REJECTED' ||
+            err?.code === 'NATIVE_PERMISSION_REJECTED') &&
+          !signal?.aborted
+        ) {
+          const refreshed = await refreshCredential();
+          return await invokeWithRecovery(refreshed.access);
         }
         throw err;
       }
     };
 
-    try {
-      return await invokeWithRecovery(cred.access);
-    } catch (err) {
-      if (
-        !publishedToCallback &&
-        (err?.code === 'NATIVE_PERMISSION_OR_AUTH' ||
-          err?.code === 'NATIVE_AUTH_REJECTED' ||
-          err?.code === 'NATIVE_PERMISSION_REJECTED') &&
-        !signal?.aborted
-      ) {
-        // Pin retry strictly to the original request's account epoch so switching accounts
-        // between attempt 1 and retry can never send Account A's prompt/images to Account B.
-        const refreshed = await authManager.getValidCredential({
-          signal,
-          forceRefresh: true,
-          ...(cred.accountEpoch !== undefined ? { expectedAccountEpoch: cred.accountEpoch } : {}),
-        });
-        return await invokeWithRecovery(refreshed.access);
-      }
-      throw err;
+    if (hasPoolAccounts()) {
+      const { value, account, failoverFrom } = await runWithAccountPool(
+        (cred) => executeForCredential(cred, { refreshCredential: null }),
+        { preferredAccountId, signal },
+      );
+      return {
+        ...value,
+        ...(account ? { account } : {}),
+        ...(failoverFrom ? { failoverFrom } : {}),
+      };
     }
+
+    const cred = await authManager.getValidCredential({ signal });
+    return await executeForCredential(cred, {
+      refreshCredential: async () => await authManager.getValidCredential({
+        signal,
+        forceRefresh: true,
+        ...(cred.accountEpoch !== undefined ? { expectedAccountEpoch: cred.accountEpoch } : {}),
+      }),
+    });
   }
 
-  async function runAskGemini(args, { signal, onTextDelta, timeoutMs: reqTimeoutMs, responseFormat } = {}) {
+  async function runAskGemini(args, { signal, onTextDelta, timeoutMs: reqTimeoutMs, responseFormat, preferredAccountId = null } = {}) {
     const route = resolveRequestRoute();
     const gatewayMode = route.mode === CONNECTION_MODE_GATEWAY;
     const allowedModels = gatewayMode ? resolveGatewayAllowedModels(args?.model) : ALLOWED_DIRECT_MODELS;
@@ -1246,10 +1457,10 @@ export function createMcpToolHandlers({
         modelExplicit,
       });
     }
-    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
+    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit, preferredAccountId });
   }
 
-  async function runChatTurn(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true } = {}) {
+  async function runChatTurn(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, preferredAccountId = null } = {}) {
     const route = resolveRequestRoute();
     if (route.mode === CONNECTION_MODE_GATEWAY) {
       return executeGatewayChat(payload, {
@@ -1260,10 +1471,10 @@ export function createMcpToolHandlers({
         modelExplicit,
       });
     }
-    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
+    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit, preferredAccountId });
   }
 
-  async function runGeminiSearch(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
+  async function runGeminiSearch(args, { signal, timeoutMs: reqTimeoutMs, preferredAccountId = null } = {}) {
     const route = resolveRequestRoute();
     const payload = normalizeGeminiSearchArgs(args);
     if (route.mode === CONNECTION_MODE_GATEWAY) {
@@ -1276,7 +1487,7 @@ export function createMcpToolHandlers({
       }
       return res;
     }
-    return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs });
+    return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs, preferredAccountId });
   }
 
   async function runGeminiYoutube(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
@@ -1521,9 +1732,9 @@ export function createMcpToolHandlers({
       stateSeq: ++accountStateSeq,
       serverInstanceId,
       connectionMode,
-      directAccountPreserved: Boolean(st.signedIn),
+      directAccountPreserved: Boolean(st.signedIn || hasPoolAccounts()),
       gateway: gatewayStatus,
-      signedIn: Boolean(st.signedIn),
+      signedIn: Boolean(st.signedIn || hasPoolAccounts()),
       readOnlyExternal: Boolean(st.readOnlyExternal),
       accountEpoch: typeof st.accountEpoch === 'number' ? st.accountEpoch : 0,
       accountEmail: st.signedIn && typeof st.accountEmail === 'string' && st.accountEmail ? st.accountEmail : null,
@@ -1542,13 +1753,78 @@ export function createMcpToolHandlers({
       quotaUpdatedAt: matchedQuota ? new Date().toISOString() : null,
       pendingLogin: st.pendingLogin || null,
       lastLoginOutcome: st.lastLoginOutcome || null,
+      pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl }) : null,
       features: featuresSnap,
       ...(notice ? { notice, noticeKind } : {}),
       ...(derivedError ? { errorMessage: derivedError } : {}),
     };
   }
 
-  async function runGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
+  async function fetchPoolQuotaSnapshot({ signal, timeoutMs: reqTimeoutMs = 15_000, accountId = null } = {}) {
+    if (!accountPool) return null;
+    const list = accountPool.listAccounts().filter((a) => !accountId || a.id === accountId);
+    const results = [];
+    const concurrency = 3;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < list.length) {
+        const idx = cursor++;
+        const acc = list[idx];
+        if (signal?.aborted) break;
+        try {
+          const cred = await accountPool.getValidAccountCredential(acc.id, { signal });
+          const [usageRes, subRes] = await Promise.all([
+            usageFetch(cred.access, { signal, timeoutMs: reqTimeoutMs }),
+            subFetch ? subFetch(cred.access, { signal, timeoutMs: reqTimeoutMs }).catch(() => null) : Promise.resolve(null),
+          ]);
+          const usageInfo = decodeUsageInfo(usageRes.payload);
+          const rows = toStructuredQuotaRows(usageInfo);
+          accountPool.recordQuotaSnapshot(acc.id, rows);
+          if (subRes?.payload) {
+            const subInfo = decodeSubscription(subRes.payload);
+            if (subInfo?.tier && subInfo.tier !== 'unknown') {
+              accountPool.recordVerifiedSubscription(acc.id, subInfo.tier, 'GetUserStatus');
+            }
+          }
+          accountPool.clearAccountCooldown(acc.id);
+          results.push({ accountId: acc.id, ok: true, rows });
+        } catch (err) {
+          if (err?.code === 'OAUTH_INVALID_GRANT') {
+            accountPool.markAccountCooldown(acc.id, { reason: 'needs_reauth', needsReauth: true });
+          }
+          results.push({
+            accountId: acc.id,
+            ok: false,
+            error: formatFriendlyMcpError(err, loginCommand),
+          });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, list.length)) }, () => worker()));
+    return { results, pool: accountPool.getPoolStatus({ includeLoginUrl: true }) };
+  }
+
+  function formatInlineOrSavedMedia(buf, mimeType, filename, prefix = 'studio') {
+    const buffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (buffer.byteLength <= MAX_STUDIO_INLINE_MEDIA_BYTES) {
+      return {
+        dataUrl: `data:${mimeType};base64,${buffer.toString('base64')}`,
+        bytes: buffer.byteLength,
+        savedPath: null,
+      };
+    }
+    fs.mkdirSync(STUDIO_DEFAULT_OUTPUT_DIR, { recursive: true, mode: 0o700 });
+    const safeName = String(filename || `${prefix}-${Date.now()}.bin`).replace(/[^A-Za-z0-9._-]/g, '_');
+    const outPath = path.join(STUDIO_DEFAULT_OUTPUT_DIR, `${Date.now()}-${safeName}`);
+    fs.writeFileSync(outPath, buffer, { mode: 0o600 });
+    return {
+      dataUrl: null,
+      bytes: buffer.byteLength,
+      savedPath: outPath,
+    };
+  }
+
+  async function runGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs, preferredAccountId = null } = {}) {
     if (signal?.aborted) {
       throw Object.assign(new Error('Image generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
@@ -1591,19 +1867,6 @@ export function createMcpToolHandlers({
     }
     const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
     if (args?.images !== undefined) assertRouteUnchanged(route);
-    const cred = await authManager.getValidCredential({ signal });
-    const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
-    const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'nano-banana';
-    const requestedModel = typeof args?.model === 'string' && args.model.trim() ? args.model.trim() : defaultModel;
-    const normalized = normalizeGeminiGenerateImageArgs(
-      { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
-      {
-        allowOutputPath: true,
-        allowAutoModel: true,
-        defaultModel: requestedModel,
-        loadReferenceImages: (items) => items,
-      },
-    );
     const assertDirectImageQualityEligible = (quality, credential) => {
       if (quality !== 'high') return;
       const tier = credential?.subscriptionRpc === 'GetUserStatus' ? credential.subscriptionTier : 'unknown';
@@ -1624,55 +1887,76 @@ export function createMcpToolHandlers({
       );
     };
 
+    const runForCredential = async (credential, refreshDownloadAccessToken) => {
+      const confirmedTier = credential.subscriptionRpc === 'GetUserStatus' ? credential.subscriptionTier : 'unknown';
+      const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'nano-banana';
+      const requestedModel = typeof args?.model === 'string' && args.model.trim() ? args.model.trim() : defaultModel;
+      const normalized = normalizeGeminiGenerateImageArgs(
+        { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
+        {
+          allowOutputPath: true,
+          allowAutoModel: true,
+          defaultModel: requestedModel,
+          loadReferenceImages: (items) => items,
+        },
+      );
+      assertDirectImageQualityEligible(normalized.quality, credential);
+      const genResult = await runNativeImageGeneration(credential.access, normalized, {
+        signal,
+        deadlineAt,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+        accountId: credential.id || credential.accountKey || 'mcp',
+        blobCache: imageBlobCache,
+        ...(refreshDownloadAccessToken ? { refreshAccessToken: refreshDownloadAccessToken } : {}),
+        ...(uploadImages ? { uploadImages } : {}),
+        openTurn,
+        downloadImage: downloadGeneratedImage,
+      });
+      const first = genResult.images[0];
+      return {
+        data: first.data,
+        mimeType: first.mimeType,
+        width: first.width,
+        height: first.height,
+        model: genResult.model,
+        attribution: genResult.attribution,
+        outputPath: normalized.outputPath,
+        ...(first.imageId ? { imageId: first.imageId } : {}),
+        ...(first.generator ? { generator: first.generator } : {}),
+      };
+    };
+
+    if (hasPoolAccounts()) {
+      const { value, account, failoverFrom } = await runWithAccountPool(
+        (credential, { refreshAccessToken }) => runForCredential(credential, refreshAccessToken),
+        { preferredAccountId, signal, canFailover: () => Date.now() < deadlineAt },
+      );
+      return {
+        ...value,
+        ...(account ? { account } : {}),
+        ...(failoverFrom ? { failoverFrom } : {}),
+      };
+    }
+
+    const cred = await authManager.getValidCredential({ signal });
     const refreshSameAccountCred = async () =>
       await authManager.getValidCredential({
         signal,
         forceRefresh: true,
         expectedAccountEpoch: cred.accountEpoch,
       });
-
     const refreshDownloadAccessToken = async () => (await refreshSameAccountCred()).access;
 
-    const runOnce = (credential, allowDownloadRefresh) => {
-      assertDirectImageQualityEligible(normalized.quality, credential);
-      return runNativeImageGeneration(credential.access, normalized, {
-        signal,
-        deadlineAt,
-        timeoutMs: Math.max(1, deadlineAt - Date.now()),
-        accountId: credential.accountKey || 'mcp',
-        blobCache: imageBlobCache,
-        ...(allowDownloadRefresh ? { refreshAccessToken: refreshDownloadAccessToken } : {}),
-        ...(uploadImages ? { uploadImages } : {}),
-        openTurn,
-        downloadImage: downloadGeneratedImage,
-      });
-    };
-
-    let result;
     try {
-      result = await runOnce(cred, true);
+      return await runForCredential(cred, refreshDownloadAccessToken);
     } catch (err) {
       // Only retry full generation on pre-generation auth failures; never replay a committed generation.
       if (!err?.generationCommitted && err?.code === 'NATIVE_PERMISSION_OR_AUTH' && !signal?.aborted && Date.now() < deadlineAt) {
         const refreshedCred = await refreshSameAccountCred();
-        result = await runOnce(refreshedCred, false);
-      } else {
-        throw err;
+        return await runForCredential(refreshedCred, null);
       }
+      throw err;
     }
-
-    const first = result.images[0];
-    return {
-      data: first.data,
-      mimeType: first.mimeType,
-      width: first.width,
-      height: first.height,
-      model: result.model,
-      attribution: result.attribution,
-      outputPath: normalized.outputPath,
-      ...(first.imageId ? { imageId: first.imageId } : {}),
-      ...(first.generator ? { generator: first.generator } : {}),
-    };
   }
 
   async function handleGeminiGenerateImage(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
@@ -1731,7 +2015,7 @@ export function createMcpToolHandlers({
     };
   }
 
-  async function runGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs, allowModel = false } = {}) {
+  async function runGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs, allowModel = false, preferredAccountId = null } = {}) {
     const route = resolveRequestRoute();
     const effectiveTimeoutMs = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = Date.now() + effectiveTimeoutMs;
@@ -1764,19 +2048,55 @@ export function createMcpToolHandlers({
         coverOutputPath: normalized.coverOutputPath,
       };
     }
-    const cred = await authManager.getValidCredential({ signal });
-    const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
-    const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'lyria';
-    const normalized = normalizeGeminiGenerateMusicArgs(
-      args,
-      {
-        allowOutputPath: true,
-        allowModel,
-        allowAutoModel: true,
-        defaultModel,
-      },
-    );
+    const runForCredential = async (credential, refreshAccessToken) => {
+      const confirmedTier = credential.subscriptionRpc === 'GetUserStatus' ? credential.subscriptionTier : 'unknown';
+      const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'lyria';
+      const normalized = normalizeGeminiGenerateMusicArgs(
+        args,
+        {
+          allowOutputPath: true,
+          allowModel,
+          allowAutoModel: true,
+          defaultModel,
+        },
+      );
+      const genResult = await runNativeMusicGeneration(credential.access, normalized, {
+        signal,
+        deadlineAt,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+        ...(refreshAccessToken ? { refreshAccessToken } : {}),
+        openTurn,
+        downloadMusic: downloadGeneratedMusic,
+        downloadCover: downloadGeneratedImage,
+      });
+      const first = genResult.tracks[0];
+      return {
+        data: first.data,
+        format: first.format,
+        mimeType: first.mimeType,
+        filename: first.filename,
+        ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+        ...(first.cover ? { cover: first.cover } : {}),
+        model: genResult.model,
+        attribution: genResult.attribution,
+        outputPath: normalized.outputPath,
+        coverOutputPath: normalized.coverOutputPath,
+      };
+    };
 
+    if (hasPoolAccounts()) {
+      const { value, account, failoverFrom } = await runWithAccountPool(
+        (credential, { refreshAccessToken }) => runForCredential(credential, refreshAccessToken),
+        { preferredAccountId, signal, canFailover: () => Date.now() < deadlineAt },
+      );
+      return {
+        ...value,
+        ...(account ? { account } : {}),
+        ...(failoverFrom ? { failoverFrom } : {}),
+      };
+    }
+
+    const cred = await authManager.getValidCredential({ signal });
     const refreshSameAccount = async () => {
       const refreshed = await authManager.getValidCredential({
         signal,
@@ -1786,43 +2106,16 @@ export function createMcpToolHandlers({
       return refreshed.access;
     };
 
-    const runOnce = (accessToken, allowDownloadRefresh) =>
-      runNativeMusicGeneration(accessToken, normalized, {
-        signal,
-        deadlineAt,
-        timeoutMs: Math.max(1, deadlineAt - Date.now()),
-        ...(allowDownloadRefresh ? { refreshAccessToken: refreshSameAccount } : {}),
-        openTurn,
-        downloadMusic: downloadGeneratedMusic,
-        downloadCover: downloadGeneratedImage,
-      });
-
-    let result;
     try {
-      result = await runOnce(cred.access, true);
+      return await runForCredential(cred, refreshSameAccount);
     } catch (err) {
       // Only retry full generation on pre-generation auth failures; never replay a committed generation.
       if (!err?.generationCommitted && err?.code === 'NATIVE_PERMISSION_OR_AUTH' && !signal?.aborted && Date.now() < deadlineAt) {
         const freshAccess = await refreshSameAccount();
-        result = await runOnce(freshAccess, false);
-      } else {
-        throw err;
+        return await runForCredential({ ...cred, access: freshAccess }, null);
       }
+      throw err;
     }
-
-    const first = result.tracks[0];
-    return {
-      data: first.data,
-      format: first.format,
-      mimeType: first.mimeType,
-      filename: first.filename,
-      ...(first.durationMs ? { durationMs: first.durationMs } : {}),
-      ...(first.cover ? { cover: first.cover } : {}),
-      model: result.model,
-      attribution: result.attribution,
-      outputPath: normalized.outputPath,
-      coverOutputPath: normalized.coverOutputPath,
-    };
   }
 
   async function handleGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
@@ -1919,7 +2212,7 @@ export function createMcpToolHandlers({
     };
   }
 
-  async function runGeminiGenerateVideo(args, { signal, timeoutMs: reqTimeoutMs, allowModel = false } = {}) {
+  async function runGeminiGenerateVideo(args, { signal, timeoutMs: reqTimeoutMs, allowModel = false, preferredAccountId = null } = {}) {
     if (signal?.aborted) {
       throw Object.assign(new Error('Video generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
@@ -1962,7 +2255,6 @@ export function createMcpToolHandlers({
     }
     const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
     if (args?.images !== undefined) assertRouteUnchanged(route);
-    const cred = await authManager.getValidCredential({ signal });
     const normalized = normalizeGeminiGenerateVideoArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
       {
@@ -1973,6 +2265,52 @@ export function createMcpToolHandlers({
       },
     );
 
+    const runForCredential = async (credential, refreshAccessToken) => {
+      const genResult = await runNativeVideoGeneration(credential.access, normalized, {
+        signal,
+        deadlineAt,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+        ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
+        ...(refreshAccessToken ? { refreshAccessToken } : {}),
+        ...(uploadImages ? { uploadImages } : {}),
+        openTurn,
+        pollTurn: pollVideoTurn,
+        downloadVideo: downloadGeneratedVideo,
+        downloadThumbnail: downloadGeneratedImage,
+        ...(deleteConversation ? { deleteConversation } : {}),
+      });
+      const first = genResult.videos[0];
+      return {
+        data: first.data,
+        format: first.format,
+        aspectRatio: first.aspectRatio || normalized.aspectRatio,
+        mimeType: first.mimeType,
+        filename: first.filename,
+        ...(first.width ? { width: first.width } : {}),
+        ...(first.height ? { height: first.height } : {}),
+        ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+        ...(first.thumbnail ? { thumbnail: first.thumbnail } : {}),
+        model: genResult.model,
+        attribution: genResult.attribution,
+        conversationCleanedUp: genResult.conversationCleanedUp ?? null,
+        outputPath: normalized.outputPath,
+        thumbnailOutputPath: normalized.thumbnailOutputPath,
+      };
+    };
+
+    if (hasPoolAccounts()) {
+      const { value, account, failoverFrom } = await runWithAccountPool(
+        (credential, { refreshAccessToken }) => runForCredential(credential, refreshAccessToken),
+        { preferredAccountId, signal, canFailover: () => Date.now() < deadlineAt },
+      );
+      return {
+        ...value,
+        ...(account ? { account } : {}),
+        ...(failoverFrom ? { failoverFrom } : {}),
+      };
+    }
+
+    const cred = await authManager.getValidCredential({ signal });
     const refreshSameAccount = async () => {
       const refreshed = await authManager.getValidCredential({
         signal,
@@ -1982,51 +2320,16 @@ export function createMcpToolHandlers({
       return refreshed.access;
     };
 
-    const runOnce = (accessToken, allowDownloadRefresh) =>
-      runNativeVideoGeneration(accessToken, normalized, {
-        signal,
-        deadlineAt,
-        timeoutMs: Math.max(1, deadlineAt - Date.now()),
-        ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
-        ...(allowDownloadRefresh ? { refreshAccessToken: refreshSameAccount } : {}),
-        ...(uploadImages ? { uploadImages } : {}),
-        openTurn,
-        pollTurn: pollVideoTurn,
-        downloadVideo: downloadGeneratedVideo,
-        downloadThumbnail: downloadGeneratedImage,
-        ...(deleteConversation ? { deleteConversation } : {}),
-      });
-
-    let result;
     try {
-      result = await runOnce(cred.access, true);
+      return await runForCredential(cred, refreshSameAccount);
     } catch (err) {
       // Only retry full generation on pre-commit auth failures; never replay a committed Veo job.
       if (!err?.generationCommitted && err?.code === 'NATIVE_PERMISSION_OR_AUTH' && !signal?.aborted && Date.now() < deadlineAt) {
         const freshAccess = await refreshSameAccount();
-        result = await runOnce(freshAccess, false);
-      } else {
-        throw err;
+        return await runForCredential({ ...cred, access: freshAccess }, null);
       }
+      throw err;
     }
-
-    const first = result.videos[0];
-    return {
-      data: first.data,
-      format: first.format,
-      aspectRatio: first.aspectRatio || normalized.aspectRatio,
-      mimeType: first.mimeType,
-      filename: first.filename,
-      ...(first.width ? { width: first.width } : {}),
-      ...(first.height ? { height: first.height } : {}),
-      ...(first.durationMs ? { durationMs: first.durationMs } : {}),
-      ...(first.thumbnail ? { thumbnail: first.thumbnail } : {}),
-      model: result.model,
-      attribution: result.attribution,
-      conversationCleanedUp: result.conversationCleanedUp ?? null,
-      outputPath: normalized.outputPath,
-      thumbnailOutputPath: normalized.thumbnailOutputPath,
-    };
   }
 
   async function handleGeminiGenerateVideo(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
@@ -2363,8 +2666,410 @@ export function createMcpToolHandlers({
       'save_gateway_config',
       'test_gateway_connection',
       'clear_gateway_config',
+      'pool_add_account',
+      'pool_complete_callback',
+      'pool_cancel_login',
+      'pool_select_account',
+      'pool_remove_account',
+      'pool_set_account_enabled',
+      'pool_set_routing_mode',
+      'pool_accept_terms',
+      'pool_refresh_quota',
+      'studio_chat',
+      'studio_search',
+      'studio_generate_image',
+      'studio_generate_music',
+      'studio_generate_video',
     ].includes(action)) {
       throw Object.assign(new Error(`Invalid gemini_account_ui_action: ${action}`), { code: 'INVALID_ARGUMENTS' });
+    }
+    // ── Multi-Account Pool Actions ──────────────────────────────────────────────
+    if (action === 'pool_add_account') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const flow = await accountPool.beginAddAccount({ acceptTerms: args?.accept_terms !== false });
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: 'Open the Google sign-in link (use the account you want to add).',
+        noticeKind: 'info',
+      });
+      return {
+        content: [{ type: 'text', text: flow.authorizationUrl || 'Add-account sign-in started.' }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_complete_callback') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
+      const callbackUrl = typeof args?.callback_url === 'string' ? args.callback_url.trim() : '';
+      const flow = await accountPool.completeAddAccountCallback(flowId, callbackUrl);
+      const added = flow?.addedAccount;
+      const notice = added
+        ? `${added.isNew ? 'Added' : 'Updated'} account: ${added.accountEmail || added.label}`
+        : (flow?.errorMessage || 'Sign-in finished.');
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: flow?.state === 'completed' ? notice : null,
+        noticeKind: 'ok',
+        ...(flow?.state !== 'completed' ? { errorMessage: notice } : {}),
+      });
+      return {
+        isError: flow?.state !== 'completed',
+        content: [{ type: 'text', text: notice }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_cancel_login') {
+      if (accountPool) {
+        const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
+        accountPool.cancelAddAccount(flowId);
+      }
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: 'Add-account sign-in cancelled.',
+        noticeKind: 'info',
+      });
+      return {
+        content: [{ type: 'text', text: 'Add-account sign-in cancelled.' }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_select_account') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const accountId = typeof args?.account_id === 'string' ? args.account_id.trim() : '';
+      const pool = accountPool.selectAccount(accountId);
+      const selected = pool.accounts.find((a) => a.id === accountId);
+      const label = selected?.accountEmail || selected?.label || accountId;
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: `Active account set to ${label}.`,
+        noticeKind: 'ok',
+      });
+      return {
+        content: [{ type: 'text', text: `Active account set to ${label}.` }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_remove_account') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const accountId = typeof args?.account_id === 'string' ? args.account_id.trim() : '';
+      const { removed } = accountPool.removeAccount(accountId);
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: removed ? 'Account removed from pool.' : 'Account was already removed.',
+        noticeKind: 'info',
+      });
+      return {
+        content: [{ type: 'text', text: structuredContent.notice }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_set_account_enabled') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const accountId = typeof args?.account_id === 'string' ? args.account_id.trim() : '';
+      const enabled = args?.enabled === true;
+      accountPool.setAccountEnabled(accountId, enabled);
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: `Account ${enabled ? 'enabled' : 'disabled'}.`,
+        noticeKind: 'ok',
+      });
+      return {
+        content: [{ type: 'text', text: structuredContent.notice }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_set_routing_mode') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      const mode = typeof args?.routing_mode === 'string' ? args.routing_mode.trim().toLowerCase() : '';
+      const pool = accountPool.setRoutingMode(mode);
+      const label = pool.routingMode === 'manual' ? 'Manual (pinned)' : 'Auto (quota & failover)';
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: `Routing mode set to ${label}.`,
+        noticeKind: 'ok',
+      });
+      return {
+        content: [{ type: 'text', text: structuredContent.notice }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_accept_terms') {
+      if (!accountPool) {
+        throw Object.assign(new Error('Multi-account pool is not enabled in this session.'), { code: 'POOL_UNAVAILABLE' });
+      }
+      if (args?.confirmed !== true) {
+        throw Object.assign(new Error('Explicit user confirmation (`confirmed: true`) is required.'), {
+          code: 'INVALID_TOS_CONSENT',
+        });
+      }
+      const accountId = typeof args?.account_id === 'string' ? args.account_id.trim() : '';
+      const receipt = await accountPool.acceptTermsForAccount(accountId, { signal });
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: receipt.version ? `Gemini Terms accepted (v${receipt.version}).` : 'Gemini Terms accepted.',
+        noticeKind: 'ok',
+      });
+      return {
+        content: [{ type: 'text', text: structuredContent.notice }],
+        structuredContent,
+      };
+    }
+    if (action === 'pool_refresh_quota') {
+      if (!accountPool) {
+        return await handleGeminiAccount({ action: 'refresh_quota' }, { signal });
+      }
+      const targetId = typeof args?.account_id === 'string' && args.account_id.trim() ? args.account_id.trim() : null;
+      const snap = await fetchPoolQuotaSnapshot({ signal, accountId: targetId });
+      const okCount = snap?.results?.filter((r) => r.ok).length ?? 0;
+      const total = snap?.results?.length ?? 0;
+      const structuredContent = buildAccountStructuredState({
+        includeLoginUrl: true,
+        notice: total > 0 ? `Quota refreshed for ${okCount}/${total} account(s).` : 'No accounts in pool yet.',
+        noticeKind: okCount > 0 || total === 0 ? 'ok' : 'err',
+      });
+      return {
+        content: [{ type: 'text', text: structuredContent.notice }],
+        structuredContent,
+      };
+    }
+    // ── Direct Studio Actions (no intermediary model!) ──────────────────────────
+    if (action === 'studio_chat') {
+      const preferredAccountId = typeof args?.account_id === 'string' && args.account_id.trim()
+        ? args.account_id.trim()
+        : null;
+      const rawModel = typeof args?.model === 'string' && args.model.trim() && args.model.trim() !== 'auto'
+        ? args.model.trim()
+        : undefined;
+      const system = typeof args?.system === 'string' && args.system.trim() ? args.system.trim() : undefined;
+      const thinkingLevel = args?.thinking_level !== undefined ? args.thinking_level : undefined;
+      const rawMessages = Array.isArray(args?.messages) ? args.messages : [];
+      const hasMultiTurn = rawMessages.length > 0;
+      let res;
+      if (hasMultiTurn) {
+        const sanitized = rawMessages
+          .filter((m) => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant'))
+          .slice(-40)
+          .map((m) => ({
+            role: m.role,
+            content: typeof m.content === 'string' ? m.content : '',
+          }));
+        if (!sanitized.length || sanitized[sanitized.length - 1].role !== 'user') {
+          throw Object.assign(new Error('Last message must be a user message.'), { code: 'INVALID_ARGUMENTS' });
+        }
+        const messagesPayload = [];
+        if (system) messagesPayload.push({ role: 'system', content: system });
+        const hasAttachments = (Array.isArray(args?.images) && args.images.length > 0) ||
+          (Array.isArray(args?.documents) && args.documents.length > 0);
+        let imageCache;
+        let lastParts = null;
+        if (hasAttachments) {
+          const imgList = validateImageEntryList(args?.images);
+          const docList = validateDocumentEntryList(args?.documents);
+          imageCache = createValidatedImageCache();
+          const byteBudget = createAttachmentByteBudget();
+          const preloadedImages = imgList ? await loadLocalOrInlineImagePartsAsync(imgList, { imageCache, byteBudget }) : [];
+          const preloadedDocuments = docList ? await loadLocalOrInlineDocumentPartsAsync(docList, { imageCache, byteBudget }) : [];
+          lastParts = [
+            { type: 'text', text: sanitized[sanitized.length - 1].content },
+            ...preloadedImages,
+            ...preloadedDocuments,
+          ];
+        }
+        for (let i = 0; i < sanitized.length; i++) {
+          if (i === sanitized.length - 1 && lastParts) {
+            messagesPayload.push({ role: 'user', content: lastParts });
+          } else {
+            messagesPayload.push(sanitized[i]);
+          }
+        }
+        const chatPayload = {
+          model: rawModel || 'gemini-neon',
+          messages: messagesPayload,
+          ...(thinkingLevel !== undefined ? { thinking_level: Number(thinkingLevel) } : {}),
+        };
+        res = await runChatTurn(chatPayload, {
+          signal,
+          imageCache,
+          modelExplicit: Boolean(rawModel),
+          preferredAccountId,
+        });
+      } else {
+        const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
+        res = await runAskGemini(
+          {
+            prompt,
+            ...(rawModel ? { model: rawModel } : {}),
+            ...(system ? { system } : {}),
+            ...(thinkingLevel !== undefined ? { thinking_level: thinkingLevel } : {}),
+            ...(Array.isArray(args?.images) && args.images.length ? { images: args.images } : {}),
+            ...(Array.isArray(args?.documents) && args.documents.length ? { documents: args.documents } : {}),
+          },
+          { signal, preferredAccountId },
+        );
+      }
+      return {
+        content: [{ type: 'text', text: res.content || '' }],
+        structuredContent: {
+          studioAction: 'studio_chat',
+          text: res.content || '',
+          model: res.model || rawModel || 'auto',
+          account: res.account || null,
+          failoverFrom: res.failoverFrom || null,
+          incomplete: Boolean(res.incomplete),
+          incompleteReason: res.incompleteReason || null,
+          usage: res.usage || null,
+          pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
+        },
+      };
+    }
+    if (action === 'studio_search') {
+      const preferredAccountId = typeof args?.account_id === 'string' && args.account_id.trim()
+        ? args.account_id.trim()
+        : null;
+      const query = typeof args?.query === 'string' ? args.query : (typeof args?.prompt === 'string' ? args.prompt : '');
+      const res = await runGeminiSearch({ query }, { signal, preferredAccountId });
+      const citations = Array.isArray(res.annotations) ? res.annotations : [];
+      const sourcesMd = formatMcpCitationsMarkdown(citations);
+      return {
+        content: [{ type: 'text', text: res.content || '' }],
+        structuredContent: {
+          studioAction: 'studio_search',
+          text: res.content || '',
+          sourcesMarkdown: sourcesMd || '',
+          citations,
+          model: res.model || 'gemini-hydrogen',
+          account: res.account || null,
+          failoverFrom: res.failoverFrom || null,
+          pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
+        },
+      };
+    }
+    if (action === 'studio_generate_image') {
+      const preferredAccountId = typeof args?.account_id === 'string' && args.account_id.trim()
+        ? args.account_id.trim()
+        : null;
+      const res = await runGeminiGenerateImage(
+        {
+          prompt: args?.prompt,
+          ...(args?.aspect_ratio ? { aspect_ratio: args.aspect_ratio } : {}),
+          ...(args?.quality ? { quality: args.quality } : {}),
+          ...(Array.isArray(args?.images) && args.images.length ? { images: args.images } : {}),
+        },
+        { signal, preferredAccountId },
+      );
+      const mimeType = res.mimeType || 'image/png';
+      const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+      const filename = `gemini-image-${Date.now()}.${ext}`;
+      const media = formatInlineOrSavedMedia(res.data, mimeType, filename, 'image');
+      return {
+        content: [{ type: 'text', text: `Generated image (${res.width || '?'}x${res.height || '?'}).` }],
+        structuredContent: {
+          studioAction: 'studio_generate_image',
+          dataUrl: media.dataUrl,
+          savedPath: media.savedPath,
+          bytes: media.bytes,
+          mimeType,
+          filename,
+          width: res.width || null,
+          height: res.height || null,
+          model: res.model || 'nano-banana',
+          attribution: res.attribution || null,
+          account: res.account || null,
+          failoverFrom: res.failoverFrom || null,
+          pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
+        },
+      };
+    }
+    if (action === 'studio_generate_music') {
+      const preferredAccountId = typeof args?.account_id === 'string' && args.account_id.trim()
+        ? args.account_id.trim()
+        : null;
+      const res = await runGeminiGenerateMusic(
+        {
+          prompt: args?.prompt,
+          ...(args?.format ? { format: args.format } : {}),
+          ...(typeof args?.include_cover === 'boolean' ? { include_cover: args.include_cover } : {}),
+        },
+        { signal, preferredAccountId },
+      );
+      const audioMedia = formatInlineOrSavedMedia(res.data, res.mimeType || 'audio/mpeg', res.filename || `gemini-music-${Date.now()}.mp3`, 'music');
+      const coverMedia = res.cover?.data
+        ? formatInlineOrSavedMedia(res.cover.data, res.cover.mimeType || 'image/png', `gemini-cover-${Date.now()}.png`, 'cover')
+        : null;
+      return {
+        content: [{ type: 'text', text: `Generated music track (${res.filename || 'audio'}).` }],
+        structuredContent: {
+          studioAction: 'studio_generate_music',
+          dataUrl: audioMedia.dataUrl,
+          savedPath: audioMedia.savedPath,
+          bytes: audioMedia.bytes,
+          mimeType: res.mimeType || 'audio/mpeg',
+          filename: res.filename || 'gemini-music.mp3',
+          coverDataUrl: coverMedia?.dataUrl || null,
+          coverSavedPath: coverMedia?.savedPath || null,
+          coverMimeType: res.cover?.mimeType || null,
+          durationMs: res.durationMs || null,
+          model: res.model || 'lyria',
+          attribution: res.attribution || null,
+          account: res.account || null,
+          failoverFrom: res.failoverFrom || null,
+          pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
+        },
+      };
+    }
+    if (action === 'studio_generate_video') {
+      const preferredAccountId = typeof args?.account_id === 'string' && args.account_id.trim()
+        ? args.account_id.trim()
+        : null;
+      const res = await runGeminiGenerateVideo(
+        {
+          prompt: args?.prompt,
+          ...(args?.format ? { format: args.format } : {}),
+          ...(args?.aspect_ratio ? { aspect_ratio: args.aspect_ratio } : {}),
+          ...(typeof args?.include_thumbnail === 'boolean' ? { include_thumbnail: args.include_thumbnail } : {}),
+          ...(Array.isArray(args?.images) && args.images.length ? { images: args.images } : {}),
+        },
+        { signal, preferredAccountId },
+      );
+      const videoMedia = formatInlineOrSavedMedia(res.data, res.mimeType || 'video/mp4', res.filename || `gemini-video-${Date.now()}.mp4`, 'video');
+      const thumbMedia = res.thumbnail?.data
+        ? formatInlineOrSavedMedia(res.thumbnail.data, res.thumbnail.mimeType || 'image/png', `gemini-thumb-${Date.now()}.png`, 'thumb')
+        : null;
+      return {
+        content: [{ type: 'text', text: `Generated video (${res.filename || 'video'}).` }],
+        structuredContent: {
+          studioAction: 'studio_generate_video',
+          dataUrl: videoMedia.dataUrl,
+          savedPath: videoMedia.savedPath,
+          bytes: videoMedia.bytes,
+          mimeType: res.mimeType || 'video/mp4',
+          filename: res.filename || 'gemini-video.mp4',
+          format: res.format || 'mp4',
+          aspectRatio: res.aspectRatio || '16:9',
+          thumbnailDataUrl: thumbMedia?.dataUrl || null,
+          thumbnailSavedPath: thumbMedia?.savedPath || null,
+          width: res.width || null,
+          height: res.height || null,
+          durationMs: res.durationMs || null,
+          model: res.model || 'veo',
+          attribution: res.attribution || null,
+          account: res.account || null,
+          failoverFrom: res.failoverFrom || null,
+          pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
+        },
+      };
     }
     if (action === 'set_connection_mode') {
       const beforeSig = enabledToolsSignature();
@@ -2829,6 +3534,7 @@ export function createMcpToolHandlers({
 
   function dispose() {
     authManager.dispose?.();
+    accountPool?.dispose?.();
   }
 
   return {

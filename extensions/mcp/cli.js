@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createMcpAuthManager } from './auth.js';
+import { createMcpAccountPool } from './account-pool.js';
 import { createMcpFeatureSettingsStore, normalizeSettingsProfile } from './settings.js';
 import { createMcpToolHandlers, parseMcpNativeYoutubeEnv } from './tools.js';
 import { createMcpServer, MCP_SERVER_VERSION } from './server.js';
@@ -18,6 +19,11 @@ Usage:
   mcp-gemini-app status          Check authentication mode and token status
   mcp-gemini-app quota           Query current subscription tier and remaining quota
   mcp-gemini-app logout          Remove locally stored OAuth credentials
+  mcp-gemini-app accounts list   List all accounts in the multi-account pool
+  mcp-gemini-app accounts add [--remote] [--no-accept-terms]  Add a Google account to the pool
+  mcp-gemini-app accounts select <id>    Pin/select active account
+  mcp-gemini-app accounts remove <id>    Remove an account from the pool
+  mcp-gemini-app accounts mode <auto|manual>  Set routing mode
   mcp-gemini-app --version       Print version
   mcp-gemini-app --help          Show this help
 
@@ -36,6 +42,7 @@ export async function runMcpCli(
     stdout = process.stdout,
     stderr = process.stderr,
     authManager,
+    accountPool,
     toolHandlers,
   } = {},
 ) {
@@ -52,6 +59,53 @@ export async function runMcpCli(
   }
 
   const auth = authManager ?? createMcpAuthManager({ env });
+  const pool = accountPool ?? createMcpAccountPool({ env });
+
+  if (command === 'accounts') {
+    const sub = args.shift() || 'list';
+    if (sub === 'list') {
+      stdout.write(JSON.stringify(pool.getPoolStatus(), null, 2) + '\n');
+      return 0;
+    }
+    if (sub === 'add') {
+      const remote = args.includes('--remote');
+      const acceptTerms = !args.includes('--no-accept-terms');
+      const added = await pool.addAccountInteractive({ remote, acceptTerms, input: stdin, output: stderr });
+      const who = added.account.accountEmail || added.account.label || added.account.id;
+      stdout.write(`${added.isNew ? 'Added' : 'Updated'} account ${who} (id: ${added.account.id}, tier: ${added.account.subscriptionTier}). Saved to ${added.poolPath}\n`);
+      return 0;
+    }
+    if (sub === 'select') {
+      const id = args[0];
+      if (!id) { stderr.write('Usage: mcp-gemini-app accounts select <accountId>\n'); return 2; }
+      const st = pool.selectAccount(id);
+      stdout.write(`Active account set to ${st.activeAccountId}\n`);
+      return 0;
+    }
+    if (sub === 'remove') {
+      const id = args[0];
+      if (!id) { stderr.write('Usage: mcp-gemini-app accounts remove <accountId>\n'); return 2; }
+      const { removed } = pool.removeAccount(id);
+      stdout.write(removed ? `Removed account ${id}\n` : `Account not found: ${id}\n`);
+      return removed ? 0 : 1;
+    }
+    if (sub === 'mode') {
+      const mode = args[0];
+      if (!mode) { stderr.write('Usage: mcp-gemini-app accounts mode <auto|manual>\n'); return 2; }
+      const st = pool.setRoutingMode(mode);
+      stdout.write(`Routing mode set to ${st.routingMode}\n`);
+      return 0;
+    }
+    if (sub === 'enable' || sub === 'disable') {
+      const id = args[0];
+      if (!id) { stderr.write(`Usage: mcp-gemini-app accounts ${sub} <accountId>\n`); return 2; }
+      pool.setAccountEnabled(id, sub === 'enable');
+      stdout.write(`Account ${id} ${sub}d.\n`);
+      return 0;
+    }
+    stderr.write(`Unknown accounts subcommand: ${sub}\n`);
+    return 2;
+  }
 
   if (command === 'login') {
     const allowedLoginFlags = new Set(['--remote', '--accept-terms', '--no-accept-terms']);
@@ -89,7 +143,7 @@ export async function runMcpCli(
   }
 
   if (command === 'quota') {
-    const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth });
+    const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth, accountPool: pool });
     const res = await handlers.callTool('gemini_quota', {});
     const text = res.content?.map((c) => c.text).join('\n') || '';
     if (res.isError) {
@@ -140,6 +194,7 @@ export async function runMcpCli(
       : createMcpFeatureSettingsStore({ profile, youtubeDefault: enableYoutube, env });
     const handlers = toolHandlers ?? createMcpToolHandlers({
       authManager: auth,
+      accountPool: pool,
       enableYoutube,
       featureSettings,
     });
