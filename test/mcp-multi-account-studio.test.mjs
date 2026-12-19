@@ -9,6 +9,7 @@ import { createMcpAccountPool } from '../extensions/mcp/account-pool.js';
 import { createMcpAuthManager, writeStoredCredential } from '../extensions/mcp/auth.js';
 import { createMcpToolHandlers } from '../extensions/mcp/tools.js';
 import { renderAccountAppHtml } from '../extensions/mcp/account-app.js';
+import { createStudioAgentExecutor, runStudioAgentLoop } from '../extensions/mcp/studio-agent.js';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 
 function makeTmpDir(prefix = 'mcp-pool-test-') {
@@ -331,6 +332,89 @@ test('renderAccountAppHtml compiles cleanly with Direct Studio & Multi-Account P
   assert.ok(html.includes('pool_add_account'));
   assert.ok(html.includes('pool_set_routing_mode'));
   assert.ok(html.includes('pool_refresh_quota'));
+  assert.ok(html.includes('agent_mode'));
+  assert.ok(html.includes('workspace_dir'));
+  assert.ok(html.includes('studio-tool-steps'));
   // Zero localStorage usage
   assert.equal(/\blocalStorage\b/.test(scriptMatch[1]), false);
+});
+
+test('studio-agent executes ls, read, find, grep, write_file, edit_file, run_command and enforces workspace bounds', async () => {
+  const dir = makeTmpDir('mcp-studio-agent-');
+  try {
+    fs.writeFileSync(path.join(dir, 'hello.txt'), 'line1\nhello world\nline3\n', 'utf8');
+    const fullExec = createStudioAgentExecutor(dir, 'full');
+    const roExec = createStudioAgentExecutor(dir, 'readonly');
+
+    const lsRes = await fullExec.execute('ls', {});
+    assert.equal(lsRes.ok, true);
+    assert.ok(lsRes.output.includes('hello.txt'));
+
+    const readRes = await fullExec.execute('read', { path: 'hello.txt' });
+    assert.equal(readRes.ok, true);
+    assert.ok(readRes.output.includes('2: hello world'));
+
+    const grepRes = await fullExec.execute('grep', { pattern: 'hello world' });
+    assert.equal(grepRes.ok, true);
+    assert.ok(grepRes.output.includes('hello.txt:2:'));
+
+    const writeRes = await fullExec.execute('write_file', { path: 'sub/created.js', content: 'export const x = 1;\n' });
+    assert.equal(writeRes.ok, true);
+    assert.equal(fs.readFileSync(path.join(dir, 'sub', 'created.js'), 'utf8'), 'export const x = 1;\n');
+
+    const editRes = await fullExec.execute('edit_file', {
+      path: 'sub/created.js',
+      old_text: 'export const x = 1;',
+      new_text: 'export const x = 42;',
+    });
+    assert.equal(editRes.ok, true);
+    assert.equal(fs.readFileSync(path.join(dir, 'sub', 'created.js'), 'utf8'), 'export const x = 42;\n');
+
+    const findRes = await fullExec.execute('find', { pattern: '*.js' });
+    assert.equal(findRes.ok, true);
+    assert.ok(findRes.output.includes('sub/created.js'));
+
+    const cmdRes = await fullExec.execute('run_command', { command: 'node -e "console.log(21*2)"' });
+    assert.equal(cmdRes.ok, true);
+    assert.ok(cmdRes.output.includes('42'));
+
+    // Path traversal blocked
+    const escapeRes = await fullExec.execute('read', { path: '../outside.txt' });
+    assert.equal(escapeRes.ok, false);
+    assert.ok(escapeRes.output.includes('escapes workspace root'));
+
+    // Readonly mode blocks write_file and run_command
+    const roWrite = await roExec.execute('write_file', { path: 'blocked.txt', content: 'no' });
+    assert.equal(roWrite.ok, false);
+    const roCmd = await roExec.execute('run_command', { command: 'echo hi' });
+    assert.equal(roCmd.ok, false);
+
+    // Multi-turn agent loop test
+    let turnCount = 0;
+    const loopRes = await runStudioAgentLoop({
+      runChatTurn: async (payload) => {
+        turnCount++;
+        if (turnCount === 1) {
+          return {
+            content: '',
+            model: 'gemini-auto',
+            toolCalls: [{ id: 'c1', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'hello.txt', old_text: 'hello world', new_text: 'hello agent' }) } }],
+          };
+        }
+        const lastMsg = payload.messages[payload.messages.length - 1];
+        assert.equal(lastMsg.role, 'tool');
+        assert.ok(lastMsg.content.includes('Edited hello.txt'));
+        return { content: 'Updated hello.txt successfully.', model: 'gemini-auto', toolCalls: [] };
+      },
+      messages: [{ role: 'user', content: 'Update hello.txt' }],
+      agentMode: 'full',
+      workspaceDir: dir,
+    });
+    assert.equal(loopRes.turns, 2);
+    assert.equal(loopRes.toolCalls.length, 1);
+    assert.equal(loopRes.toolCalls[0].ok, true);
+    assert.ok(fs.readFileSync(path.join(dir, 'hello.txt'), 'utf8').includes('hello agent'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

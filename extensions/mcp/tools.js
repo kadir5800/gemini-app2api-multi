@@ -76,6 +76,14 @@ import {
 } from './settings.js';
 import { createGatewayClient } from './gateway-client.js';
 import { ALLOWED_POOL_ROUTING_MODES } from './account-pool.js';
+import {
+  AGENT_MODE_FULL,
+  AGENT_MODE_OFF,
+  AGENT_MODE_READONLY,
+  ALLOWED_AGENT_MODES,
+  resolveDefaultWorkspaceRoot,
+  runStudioAgentLoop,
+} from './studio-agent.js';
 import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from '../../src/gateway/quota-failover.mjs';
 
 const MAX_STUDIO_INLINE_MEDIA_BYTES = 16 * 1024 * 1024;
@@ -202,6 +210,9 @@ function buildStandaloneToolDefinitions({ includeYoutube = false, gatewayMode = 
           query: { type: 'string' },
           system: { type: 'string' },
           thinking_level: { type: ['integer', 'string'] },
+          agent_mode: { type: 'string', enum: ALLOWED_AGENT_MODES },
+          workspace_dir: { type: 'string' },
+          max_turns: { type: 'integer', minimum: 1, maximum: 32 },
           messages: { type: 'array' },
           images: { type: 'array' },
           documents: { type: 'array' },
@@ -219,7 +230,7 @@ function buildStandaloneToolDefinitions({ includeYoutube = false, gatewayMode = 
             ? { type: 'string' }
             : {
                 type: 'string',
-                enum: ALLOWED_WORKER_DEFAULT_MODELS,
+                enum: [...ALLOWED_WORKER_DEFAULT_MODELS, 'gemini-auto'],
               },
           connection_mode: {
             type: 'string',
@@ -1064,12 +1075,20 @@ export function createMcpToolHandlers({
       code === 'NATIVE_QUOTA_EXCEEDED' ||
       code === 'NATIVE_QUOTA_EXHAUSTED' ||
       code === 'NATIVE_QUOTA_INSUFFICIENT' ||
+      code === 'MODEL_DOWNGRADE_REJECTED' ||
       code === 'NATIVE_PERMISSION_OR_AUTH' ||
       code === 'NATIVE_AUTH_REJECTED' ||
       code === 'NATIVE_PERMISSION_REJECTED' ||
+      code === 'NATIVE_PRECONDITION_REQUIRED' ||
       code === 'OAUTH_INVALID_GRANT' ||
       code === 'OAUTH_REFRESH_FAILED' ||
-      code === 'EMPTY_RESPONSE'
+      code === 'EMPTY_RESPONSE' ||
+      code === 'EMPTY_NATIVE_RESPONSE' ||
+      code === 'NATIVE_SOFT_ERROR_RESPONSE' ||
+      code === 'INCOMPLETE_NATIVE_RESPONSE' ||
+      code === 'NATIVE_UPSTREAM_UNAVAILABLE' ||
+      code === 'NATIVE_TURN_FAILED' ||
+      code === 'NATIVE_STREAM_RESET'
     ) {
       return true;
     }
@@ -1088,6 +1107,19 @@ export function createMcpToolHandlers({
     const msg = String(err?.message || '').toLowerCase();
     if (code === 'OAUTH_INVALID_GRANT') {
       return { reason: 'needs_reauth', needsReauth: true };
+    }
+    if (code === 'MODEL_DOWNGRADE_REJECTED') {
+      return { reason: 'quota_downgraded', durationMs: 5 * 60_000 };
+    }
+    if (
+      code === 'NATIVE_SOFT_ERROR_RESPONSE' ||
+      code === 'EMPTY_NATIVE_RESPONSE' ||
+      code === 'EMPTY_RESPONSE' ||
+      code === 'NATIVE_STREAM_RESET' ||
+      code === 'NATIVE_TURN_FAILED' ||
+      code === 'INCOMPLETE_NATIVE_RESPONSE'
+    ) {
+      return { reason: 'transient_soft_error', durationMs: 15_000 };
     }
     if (isTransientQuotaDowngrade(err)) {
       return { reason: 'quota_insufficient', durationMs: 2 * 60_000 };
@@ -1195,7 +1227,7 @@ export function createMcpToolHandlers({
     throw lastError || Object.assign(new Error('No healthy accounts available in pool.'), { code: 'POOL_EXHAUSTED' });
   }
 
-  async function callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, preferredAccountId = null } = {}) {
+  async function callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, allowAutoFallback = false, preferredAccountId = null } = {}) {
     const executeForCredential = async (cred, { refreshCredential }) => {
       const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
       const configuredDefault =
@@ -1348,25 +1380,69 @@ export function createMcpToolHandlers({
       };
 
       const canRecoverProtocol = hasTools || Boolean(effectivePayload.response_format);
+      const isDirectToolFormatError = (err) => {
+        const c = typeof err?.code === 'string' ? err.code : '';
+        return (
+          c === 'TRUNCATED_TOOL_CALL' ||
+          c === 'INVALID_TOOL_JSON' ||
+          c === 'MALFORMED_TOOL_CALL' ||
+          c === 'INVALID_TOOL_CALL' ||
+          c === 'INVALID_TOOL_ARGUMENTS' ||
+          c === 'TOOL_SIZE_LIMIT'
+        );
+      };
       const invokeWithRecovery = async (accessToken) => {
-        try {
-          return await invoke(accessToken);
-        } catch (err) {
-          const kind = canRecoverProtocol && !publishedToCallback && !signal?.aborted
-            ? automaticRecoveryKind(err, effectiveModel, { allowAutoModel: effectiveModel === 'gemini-auto' })
-            : null;
-          if (kind === 'structured_output' || kind === 'tool_protocol') {
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            if (attempt === 0) return await invoke(accessToken);
             return await invoke(accessToken, {
-              recoveryCode: err.code,
-              recoveryReason: err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null,
+              recoveryCode: lastErr.code,
+              recoveryReason: lastErr.toolProtocolReason ?? lastErr.nativeEvidence?.toolProtocolReason ?? null,
             });
+          } catch (err) {
+            lastErr = err;
+            if (!canRecoverProtocol || publishedToCallback || signal?.aborted || attempt >= 2) {
+              throw err;
+            }
+            const kind = automaticRecoveryKind(err, effectiveModel, { allowAutoModel: effectiveModel === 'gemini-auto' });
+            if (kind === 'structured_output' || kind === 'tool_protocol' || (hasTools && isDirectToolFormatError(err))) {
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw lastErr;
+      };
+
+      const isTransientSoftRetryable = (err) => {
+        const c = typeof err?.code === 'string' ? err.code : '';
+        return (
+          c === 'NATIVE_SOFT_ERROR_RESPONSE' ||
+          c === 'EMPTY_NATIVE_RESPONSE' ||
+          c === 'NATIVE_STREAM_RESET'
+        );
+      };
+
+      const invokeWithTransientRetry = async (accessToken) => {
+        try {
+          return await invokeWithRecovery(accessToken);
+        } catch (err) {
+          if (isTransientSoftRetryable(err) && !publishedToCallback && !signal?.aborted) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 350);
+              t.unref?.();
+            });
+            if (!signal?.aborted) {
+              return await invokeWithRecovery(accessToken);
+            }
           }
           throw err;
         }
       };
 
       try {
-        return await invokeWithRecovery(cred.access);
+        return await invokeWithTransientRetry(cred.access);
       } catch (err) {
         if (
           refreshCredential &&
@@ -1377,32 +1453,66 @@ export function createMcpToolHandlers({
           !signal?.aborted
         ) {
           const refreshed = await refreshCredential();
-          return await invokeWithRecovery(refreshed.access);
+          return await invokeWithTransientRetry(refreshed.access);
         }
         throw err;
       }
     };
 
-    if (hasPoolAccounts()) {
-      const { value, account, failoverFrom } = await runWithAccountPool(
-        (cred) => executeForCredential(cred, { refreshCredential: null }),
-        { preferredAccountId, signal },
-      );
+    const runAutoFallbackIfAllowed = async (err) => {
+      const canFallbackAuto =
+        (!modelExplicit || allowAutoFallback) &&
+        !payload.native_search &&
+        !payload.native_youtube &&
+        payload.model !== 'gemini-auto' &&
+        err?.code === 'MODEL_DOWNGRADE_REJECTED' &&
+        !signal?.aborted;
+      if (!canFallbackAuto) throw err;
+      const autoPayload = { ...payload, model: 'gemini-auto' };
+      delete autoPayload.thinking_level;
+      const fallbackRes = await callDirectNative(autoPayload, {
+        signal,
+        onTextDelta,
+        timeoutMs: reqTimeoutMs,
+        imageCache,
+        modelExplicit: true,
+        allowAutoFallback: false,
+        preferredAccountId,
+      });
       return {
-        ...value,
-        ...(account ? { account } : {}),
-        ...(failoverFrom ? { failoverFrom } : {}),
+        ...fallbackRes,
+        modelFallbackFrom: payload.model,
       };
+    };
+
+    if (hasPoolAccounts()) {
+      try {
+        const { value, account, failoverFrom } = await runWithAccountPool(
+          (cred) => executeForCredential(cred, { refreshCredential: null }),
+          { preferredAccountId, signal },
+        );
+        return {
+          ...value,
+          ...(account ? { account } : {}),
+          ...(failoverFrom ? { failoverFrom } : {}),
+        };
+      } catch (err) {
+        return await runAutoFallbackIfAllowed(err);
+      }
     }
 
     const cred = await authManager.getValidCredential({ signal });
-    return await executeForCredential(cred, {
-      refreshCredential: async () => await authManager.getValidCredential({
-        signal,
-        forceRefresh: true,
-        ...(cred.accountEpoch !== undefined ? { expectedAccountEpoch: cred.accountEpoch } : {}),
-      }),
-    });
+    try {
+      return await executeForCredential(cred, {
+        refreshCredential: async () => await authManager.getValidCredential({
+          signal,
+          forceRefresh: true,
+          ...(cred.accountEpoch !== undefined ? { expectedAccountEpoch: cred.accountEpoch } : {}),
+        }),
+      });
+    } catch (err) {
+      return await runAutoFallbackIfAllowed(err);
+    }
   }
 
   async function runAskGemini(args, { signal, onTextDelta, timeoutMs: reqTimeoutMs, responseFormat, preferredAccountId = null } = {}) {
@@ -1460,7 +1570,7 @@ export function createMcpToolHandlers({
     return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit, preferredAccountId });
   }
 
-  async function runChatTurn(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, preferredAccountId = null } = {}) {
+  async function runChatTurn(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true, allowAutoFallback = false, preferredAccountId = null } = {}) {
     const route = resolveRequestRoute();
     if (route.mode === CONNECTION_MODE_GATEWAY) {
       return executeGatewayChat(payload, {
@@ -1471,7 +1581,7 @@ export function createMcpToolHandlers({
         modelExplicit,
       });
     }
-    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit, preferredAccountId });
+    return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit, allowAutoFallback, preferredAccountId });
   }
 
   async function runGeminiSearch(args, { signal, timeoutMs: reqTimeoutMs, preferredAccountId = null } = {}) {
@@ -1754,6 +1864,7 @@ export function createMcpToolHandlers({
       pendingLogin: st.pendingLogin || null,
       lastLoginOutcome: st.lastLoginOutcome || null,
       pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl }) : null,
+      studioWorkspaceDefault: resolveDefaultWorkspaceRoot(),
       features: featuresSnap,
       ...(notice ? { notice, noticeKind } : {}),
       ...(derivedError ? { errorMessage: derivedError } : {}),
@@ -2854,17 +2965,25 @@ export function createMcpToolHandlers({
         : undefined;
       const system = typeof args?.system === 'string' && args.system.trim() ? args.system.trim() : undefined;
       const thinkingLevel = args?.thinking_level !== undefined ? args.thinking_level : undefined;
+      const rawAgentMode = typeof args?.agent_mode === 'string' ? args.agent_mode.trim().toLowerCase() : AGENT_MODE_OFF;
+      const agentMode = ALLOWED_AGENT_MODES.includes(rawAgentMode) ? rawAgentMode : AGENT_MODE_OFF;
+      const workspaceDir = typeof args?.workspace_dir === 'string' && args.workspace_dir.trim()
+        ? args.workspace_dir.trim()
+        : resolveDefaultWorkspaceRoot();
+      const maxTurns = Number.isInteger(Number(args?.max_turns)) ? Number(args.max_turns) : 16;
       const rawMessages = Array.isArray(args?.messages) ? args.messages : [];
       const hasMultiTurn = rawMessages.length > 0;
       let res;
-      if (hasMultiTurn) {
-        const sanitized = rawMessages
-          .filter((m) => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant'))
-          .slice(-40)
-          .map((m) => ({
-            role: m.role,
-            content: typeof m.content === 'string' ? m.content : '',
-          }));
+      if (hasMultiTurn || agentMode !== AGENT_MODE_OFF) {
+        const sanitized = hasMultiTurn
+          ? rawMessages
+              .filter((m) => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant'))
+              .slice(-40)
+              .map((m) => ({
+                role: m.role,
+                content: typeof m.content === 'string' ? m.content : '',
+              }))
+          : [{ role: 'user', content: typeof args?.prompt === 'string' ? args.prompt : '' }];
         if (!sanitized.length || sanitized[sanitized.length - 1].role !== 'user') {
           throw Object.assign(new Error('Last message must be a user message.'), { code: 'INVALID_ARGUMENTS' });
         }
@@ -2894,17 +3013,38 @@ export function createMcpToolHandlers({
             messagesPayload.push(sanitized[i]);
           }
         }
-        const chatPayload = {
-          model: rawModel || 'gemini-neon',
-          messages: messagesPayload,
-          ...(thinkingLevel !== undefined ? { thinking_level: Number(thinkingLevel) } : {}),
-        };
-        res = await runChatTurn(chatPayload, {
-          signal,
-          imageCache,
-          modelExplicit: Boolean(rawModel),
-          preferredAccountId,
-        });
+        if (agentMode === AGENT_MODE_FULL || agentMode === AGENT_MODE_READONLY) {
+          res = await runStudioAgentLoop({
+            runChatTurn,
+            model: rawModel || 'gemini-neon',
+            modelExplicit: Boolean(rawModel),
+            allowAutoFallback: true,
+            thinkingLevel: rawModel === 'gemini-auto' || rawModel === 'gemini-flash-lite' ? undefined : thinkingLevel,
+            system,
+            messages: messagesPayload,
+            agentMode,
+            workspaceDir,
+            maxTurns,
+            imageCache,
+            preferredAccountId,
+            signal,
+          });
+        } else {
+          const chatPayload = {
+            model: rawModel || 'gemini-neon',
+            messages: messagesPayload,
+            ...(thinkingLevel !== undefined && rawModel !== 'gemini-auto' && rawModel !== 'gemini-flash-lite'
+              ? { thinking_level: Number(thinkingLevel) }
+              : {}),
+          };
+          res = await runChatTurn(chatPayload, {
+            signal,
+            imageCache,
+            modelExplicit: Boolean(rawModel),
+            allowAutoFallback: true,
+            preferredAccountId,
+          });
+        }
       } else {
         const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
         res = await runAskGemini(
@@ -2925,11 +3065,16 @@ export function createMcpToolHandlers({
           studioAction: 'studio_chat',
           text: res.content || '',
           model: res.model || rawModel || 'auto',
+          ...(res.modelFallbackFrom ? { modelFallbackFrom: res.modelFallbackFrom } : {}),
           account: res.account || null,
           failoverFrom: res.failoverFrom || null,
           incomplete: Boolean(res.incomplete),
           incompleteReason: res.incompleteReason || null,
           usage: res.usage || null,
+          agentMode,
+          ...(res.workspaceDir ? { workspaceDir: res.workspaceDir } : {}),
+          ...(typeof res.turns === 'number' ? { turns: res.turns } : {}),
+          ...(Array.isArray(res.toolCalls) ? { toolCalls: res.toolCalls } : {}),
           pool: accountPool ? accountPool.getPoolStatus({ includeLoginUrl: false }) : null,
         },
       };

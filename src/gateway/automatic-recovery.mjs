@@ -22,6 +22,8 @@ export function toolRecoveryInstruction(code, reason = null) {
   if (TOOL_ERRORS.has(code)) {
     const jsonHint = code === 'INVALID_TOOL_JSON'
       ? (JSON_REASON_HINTS[reason] ?? ' The previous tool_call block failed strict JSON parsing: double-escape all backslashes (\\\\) and quotes (\\") inside shell/code strings, use \\n instead of raw newlines inside strings, avoid trailing commas, and never put multiple JSON objects inside one tool_call fence (use a separate ```tool_call block per call).')
+      : code === 'TRUNCATED_TOOL_CALL'
+        ? ' The previous tool_call block was cut off before its closing ``` fence (likely too large for one turn): split large file writes or edits into smaller tool calls (keep each write_file/edit_file under ~150 lines) and always close the JSON object and ``` fence completely.'
       : (code === 'MALFORMED_TOOL_CALL' && reason === 'hallucinated_caller_result')
         ? ' The previous attempt echoed a synthetic [Caller tool result] transcript block instead of answering or invoking a tool: never emit [Caller tool result]; either answer the user directly or emit a real ```tool_call block.'
         : '';

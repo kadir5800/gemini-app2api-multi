@@ -49,7 +49,17 @@ export async function startLoopbackLogin(config, dependencies = {}) {
   const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
   // Avoid unhandled-rejection warnings if the user closes before awaiting done.
   done.catch(() => {});
-  const server = http.createServer(async (req, res) => {
+  let ipv6Server = null;
+  function closeServers({ drainConnections = false } = {}) {
+    for (const srv of [server, ipv6Server]) {
+      if (!srv) continue;
+      if (drainConnections) {
+        try { srv.closeAllConnections(); } catch {}
+      }
+      try { srv.close(); } catch {}
+    }
+  }
+  const handleRequest = async (req, res) => {
     let consumed = false;
     try {
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer');
@@ -58,11 +68,11 @@ export async function startLoopbackLogin(config, dependencies = {}) {
       if (used || !safeEqual(url.searchParams.get('state'), state)) { res.writeHead(400); res.end('Invalid or expired login state.'); return; }
       // close() alone does not drain browser preconnects without an HTTP request.
       // Wait until the callback response is flushed before closing all owned peers.
-      res.once('finish', () => server.closeAllConnections());
+      res.once('finish', () => closeServers({ drainConnections: true }));
       const code = url.searchParams.get('code');
       if (url.searchParams.has('error') || !code) {
         used = consumed = true; res.writeHead(400); res.end('Login was not completed.');
-        clearTimeout(timer); server.close(); rejectDone(Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' })); return;
+        clearTimeout(timer); closeServers(); rejectDone(Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' })); return;
       }
       used = consumed = true;
       try {
@@ -76,7 +86,7 @@ export async function startLoopbackLogin(config, dependencies = {}) {
         resolveDone(tokens);
       } catch (error) {
         if (!res.destroyed) { res.writeHead(400); res.end('Token exchange was rejected; no credentials were saved.'); } rejectDone(error);
-      } finally { clearTimeout(timer); server.close(); }
+      } finally { clearTimeout(timer); closeServers(); }
     } catch {
       // Invalid requests must neither escape this async listener nor cancel
       // another request's valid, already-running credential exchange.
@@ -85,20 +95,38 @@ export async function startLoopbackLogin(config, dependencies = {}) {
         else { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' }); res.end('Invalid login request.'); }
       }
       if (consumed) {
-        tokenController.abort(); clearTimeout(timer); server.close();
+        tokenController.abort(); clearTimeout(timer); closeServers();
         rejectDone(Object.assign(new Error('Login callback failed.'), { code: 'LOGIN_CALLBACK_ERROR' }));
       }
     }
-  });
+  };
+  const server = http.createServer(handleRequest);
+  const listenHost = config.listenHost ?? '127.0.0.1';
   await new Promise((resolve, reject) => {
-    server.once('error', reject); server.listen(config.port ?? 0, config.listenHost ?? '127.0.0.1', resolve);
+    server.once('error', reject); server.listen(config.port ?? 0, listenHost, resolve);
   });
-  const redirectUri = `http://${config.redirectHost ?? '127.0.0.1'}:${server.address().port}${config.nativeLoopback ? '' : callbackPath}`;
+  const boundPort = server.address().port;
+  // On Windows/macOS/Linux, `localhost` frequently resolves to IPv6 `::1` first.
+  // Bind a companion `::1` listener on the same port when listening on IPv4 loopback
+  // so browser callbacks to `http://localhost:<port>` never fail with ERR_CONNECTION_REFUSED.
+  if (listenHost === '127.0.0.1') {
+    try {
+      const candidate = http.createServer(handleRequest);
+      await new Promise((resolve, reject) => {
+        candidate.once('error', reject);
+        candidate.listen({ port: boundPort, host: '::1', ipv6Only: true }, resolve);
+      });
+      ipv6Server = candidate;
+    } catch {
+      ipv6Server = null;
+    }
+  }
+  const redirectUri = `http://${config.redirectHost ?? '127.0.0.1'}:${boundPort}${config.nativeLoopback ? '' : callbackPath}`;
   const url = new URL(AUTH);
   url.search = new URLSearchParams({ client_id: config.clientId, redirect_uri: redirectUri, response_type: 'code', scope: config.scopes.join(' '), access_type: 'offline', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
   if (config.forceConsent) url.searchParams.set('prompt', 'consent');
   function close(code = 'LOGIN_CLOSED') {
-    used = true; tokenController.abort(); clearTimeout(timer); server.closeAllConnections(); server.close();
+    used = true; tokenController.abort(); clearTimeout(timer); closeServers({ drainConnections: true });
     rejectDone(Object.assign(new Error('Login closed or timed out'), { code }));
   }
   async function completeCallbackUrl(rawInput) {
@@ -128,8 +156,7 @@ export async function startLoopbackLogin(config, dependencies = {}) {
     const code = parsed.searchParams.get('code');
     if (parsed.searchParams.has('error')) {
       used = true; clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {}
-      server.close();
+      closeServers({ drainConnections: true });
       const declError = Object.assign(new Error('User login not completed'), { code: 'LOGIN_DECLINED' });
       rejectDone(declError);
       throw declError;
@@ -144,14 +171,12 @@ export async function startLoopbackLogin(config, dependencies = {}) {
       const tokens = await tokenRequest(body, config, tokenDependencies);
       if (tokenController.signal.aborted) throw Object.assign(new Error('Login aborted'), { code: 'LOGIN_ABORTED' });
       clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {} 
-      server.close();
+      closeServers({ drainConnections: true });
       resolveDone(tokens);
       return tokens;
     } catch (error) {
       clearTimeout(timer);
-      try { server.closeAllConnections(); } catch {} 
-      server.close();
+      closeServers({ drainConnections: true });
       rejectDone(error);
       throw error;
     }

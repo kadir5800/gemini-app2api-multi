@@ -1569,6 +1569,10 @@ ${STUDIO_PANEL_CSS}
       clearTimeout(studio.poolPollTimer);
       studio.poolPollTimer = null;
     }
+    if (typeof studio !== 'undefined' && studio.poolCopyTimer) {
+      clearTimeout(studio.poolCopyTimer);
+      studio.poolCopyTimer = null;
+    }
     if (bootstrapTimer) {
       clearTimeout(bootstrapTimer);
       bootstrapTimer = null;

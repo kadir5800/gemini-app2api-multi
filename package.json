@@ -72,6 +72,8 @@
   },
   "scripts": {
     "start": "node src/gateway-server.mjs",
+    "studio": "node studio-app/server.mjs",
+    "build:studio-exe": "node scripts/build-studio-exe.mjs",
     "dev": "node --watch src/gateway-server.mjs",
     "internal:start": "node scripts/internal-server.mjs start",
     "internal:stop": "node scripts/internal-server.mjs stop",
